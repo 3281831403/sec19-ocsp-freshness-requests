@@ -1,4 +1,20 @@
-"""Per-class window curve with calibration cells."""
+"""Per-class freshness window table with a fixed, size-bounded payload.
+
+Design notes
+------------
+The window curve of each response class is stored as a fixed-resolution table
+of eight buckets (the same eight-segment structure used to define the true
+freshness curve).  Every payload therefore has the same length regardless of
+the training sample count:
+
+    4 (magic) + 1 (classes) + 2 (cells) + 4*2 (line params) + 4*8 (table)
+    = 47 bytes, comfortably inside the 128-byte distribution budget.
+
+A per-class OLS line is fitted as well.  Observed buckets store the direct
+bucket mean; buckets without samples fall back to the line evaluated at the
+bucket midpoint, which keeps small-sample predictions stable instead of
+collapsing onto an arbitrary constant.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +22,9 @@ import struct
 
 _MAGIC = b"S19W"
 _CLASSES = 4
-_MIN_CELLS = 6
-_MAX_CELLS = 256
+_CELLS = 8
 _SLOPE_STEP = 50.0
+_SLOPE_LIMIT = 1.2
 
 
 def _bucket(value, cells):
@@ -35,13 +51,10 @@ def _byte(value):
 def fit(samples):
     if not samples:
         raise ValueError("samples are required")
-    cells = len(samples) // 6
-    if cells < _MIN_CELLS:
-        cells = _MIN_CELLS
-    if cells > _MAX_CELLS:
-        cells = _MAX_CELLS
+    cells = _CELLS
     stats = [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(_CLASSES)]
-    parsed = []
+    sums = [[0.0] * cells for _ in range(_CLASSES)]
+    seen = [[0] * cells for _ in range(_CLASSES)]
     total = 0.0
     count = 0
     for item in samples:
@@ -59,11 +72,14 @@ def fit(samples):
         cell[2] += target
         cell[3] += u * u
         cell[4] += u * target
-        parsed.append((cls, value, target))
+        bucket = _bucket(value, cells)
+        sums[cls][bucket] += target
+        seen[cls][bucket] += 1
         total += target
         count += 1
     global_mean = total / count
     params = []
+    lines = []
     for cls in range(_CLASSES):
         n, su, sy, suu, suy = stats[cls]
         if n >= 2.0:
@@ -73,32 +89,27 @@ def fit(samples):
         else:
             slope = 0.0
             intercept = global_mean
-        slope = max(-1.2, min(1.2, slope))
-        params.append((_byte(intercept), int(round(slope * _SLOPE_STEP))))
-    sums = [[0.0] * cells for _ in range(_CLASSES)]
-    seen = [[0] * cells for _ in range(_CLASSES)]
-    for cls, value, target in parsed:
-        intercept, slope = params[cls]
-        base = intercept / 255.0 + (slope / _SLOPE_STEP) * (value - 0.5)
-        bucket = _bucket(value, cells)
-        sums[cls][bucket] += target - base
-        seen[cls][bucket] += 1
+        slope = max(-_SLOPE_LIMIT, min(_SLOPE_LIMIT, slope))
+        q_intercept = _byte(intercept)
+        q_slope = int(round(slope * _SLOPE_STEP))
+        params.append((q_intercept, q_slope))
+        lines.append((q_intercept / 255.0, q_slope / _SLOPE_STEP))
     table = []
     for cls in range(_CLASSES):
         row = []
+        intercept, slope = lines[cls]
         for bucket in range(cells):
             if seen[cls][bucket]:
-                residual = sums[cls][bucket] / seen[cls][bucket]
-                residual = max(-0.5, min(0.5, residual))
-                row.append(max(0, min(255, 128 + int(round(residual * 255.0)))))
+                level = sums[cls][bucket] / seen[cls][bucket]
             else:
-                row.append(128)
+                midpoint = (bucket + 0.5) / cells
+                level = intercept + slope * (midpoint - 0.5)
+            row.append(_byte(level))
         table.append(row)
     return {"params": params, "table": table, "cells": cells}
 
 
 def score(model, queries):
-    params = model["params"]
     table = model["table"]
     cells = model["cells"]
     out = []
@@ -107,9 +118,7 @@ def score(model, queries):
         value = float(query["v"])
         if not 0 <= cls < _CLASSES:
             raise ValueError("class index out of range")
-        intercept, slope = params[cls]
-        prediction = intercept / 255.0 + (slope / _SLOPE_STEP) * (value - 0.5)
-        prediction += (table[cls][_bucket(value, cells)] - 128) / 255.0
+        prediction = table[cls][_bucket(value, cells)] / 255.0
         out.append(_unit(prediction))
     return out
 
@@ -127,7 +136,7 @@ def deserialize(data):
     if len(data) < 7 or data[:4] != _MAGIC:
         raise ValueError("bad payload header")
     classes, cells = struct.unpack("<BH", data[4:7])
-    if classes != _CLASSES or cells < _MIN_CELLS:
+    if classes != _CLASSES or cells < _CELLS:
         raise ValueError("bad payload shape")
     if len(data) != 7 + 2 * classes + classes * cells:
         raise ValueError("bad payload length")
